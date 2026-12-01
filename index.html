@@ -189,7 +189,7 @@ body{font-family:-apple-system,system-ui,sans-serif;color:var(--tx);font-size:14
     <div style="display:flex;align-items:center;gap:8px">
       <span style="font-size:22px">🚗</span>
       <span style="font-size:18px;font-weight:900;letter-spacing:-.5px;color:#0d2b3e">Frota<span style="color:#f59e0b">ndo</span></span>
-      <span style="font-size:10px;color:#94a3b8;font-weight:600;background:#f1f5f9;border-radius:99px;padding:2px 8px">v2.19.67</span>
+      <span style="font-size:10px;color:#94a3b8;font-weight:600;background:#f1f5f9;border-radius:99px;padding:2px 8px">v2.19.68</span>
     </div>
     <div style="display:flex;gap:8px">
       <button onclick="irParaLogin()" style="background:transparent;color:#0d2b3e;border:1.5px solid #cbd5e1;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit">Entrar</button>
@@ -11208,6 +11208,60 @@ function editarLoc(id){
   });
 }
 
+// Caução realmente recebida pelos pagamentos: parcelas de aluguel pagas (parte da
+// caução) + pagamentos avulsos de caução pagos. Não inclui a entrada à vista.
+function _caucRecebidaEmPagamentos(locId){
+  return DB.pags.filter(p=>p.locId===locId&&p.pago&&!p.cancelado)
+    .reduce((s,p)=>s+Number(p.caucAvulso?p.val:(p.valCauc||0)),0);
+}
+
+// Caução paga que o contrato deve registrar, conforme a forma de pagamento.
+function _caucPagoEsperado(loc){
+  const total=Number(loc.cauc||0);
+  if(loc.caucModo==='integral') return total;
+  if(loc.caucModo==='dispensado') return 0;
+  return Math.min(total, Number(loc.caucEntrada||0)+_caucRecebidaEmPagamentos(loc.id));
+}
+
+// Refaz a caução das parcelas de aluguel AINDA NÃO PAGAS conforme a forma de
+// pagamento atual. Parcelas pagas e canceladas não mudam. Usada ao editar o contrato.
+async function _recalcularCaucaoPendentes(loc){
+  const aluguel=DB.pags.filter(p=>p.locId===loc.id&&!p.caucAvulso&&!p.manual)
+    .sort((a,b)=>String(a.dataVenc||'').localeCompare(String(b.dataVenc||'')));
+  const somaSemanal=loc.caucModo==='parcelado'||loc.caucModo==='bloco';
+  // Já programado antes das pendentes: entrada + caução de parcelas pagas + avulsos não cancelados
+  let prog=Number(loc.caucEntrada||0)
+    +aluguel.filter(p=>p.pago&&!p.cancelado).reduce((s,p)=>s+Number(p.valCauc||0),0)
+    +DB.pags.filter(p=>p.locId===loc.id&&p.caucAvulso&&!p.cancelado).reduce((s,p)=>s+Number(p.val||0),0);
+  let alteradas=0;
+  for(let i=0;i<aluguel.length;i++){
+    const p=aluguel[i];
+    if(p.pago||p.cancelado) continue;
+    const v=somaSemanal?_caucaoDaSemana(loc,i+1,prog):0;
+    prog+=v;
+    const novoVal=Math.round((_valParcelaSemCaucao(p,loc)+v)*100)/100;
+    if(Math.abs(Number(p.valCauc||0)-v)<0.005&&Math.abs(Number(p.val||0)-novoVal)<0.005) continue;
+    const upd={val:novoVal,valCauc:v,temCauc:v>0};
+    const r=await Repo.pagamentos.atualizar(p.id,upd);
+    if(r.error) return {erro:r.mensagem,alteradas};
+    DB.pags=DB.pags.map(x=>x.id===p.id?{...x,...upd}:x);
+    alteradas++;
+  }
+  // Saiu do modo mensal: cancela as cobranças mensais de caução ainda não pagas
+  if(loc.caucModo!=='mensal'){
+    const mensais=DB.pags.filter(p=>p.locId===loc.id&&p.caucAvulso&&!p.pago&&!p.cancelado&&String(p.sem||'').startsWith('Caução mensal'));
+    for(const p of mensais){
+      const r=await Repo.pagamentos.atualizar(p.id,{cancelado:true});
+      if(r.error) return {erro:r.mensagem,alteradas};
+      DB.pags=DB.pags.map(x=>x.id===p.id?{...x,cancelado:true}:x);
+      alteradas++;
+    }
+  } else {
+    if(await _gerarCaucaoMensal(loc)) alteradas++;
+  }
+  return {alteradas};
+}
+
 async function salvarEditLoc(id){
   const locAtual=DB.locs.find(x=>x.id===id);
   const caucModo=document.getElementById('ml-cauc-modo')?.value||'integral';
@@ -11245,18 +11299,29 @@ async function salvarEditLoc(id){
     comarca:document.getElementById('ml-comarca')?.value?.trim()||'',
     uso:document.getElementById('ml-uso')?.value||'exclusivo',
   };
-  // A entrada foi registrada como caução paga na criação: se mudou, ajusta pela diferença
-  const entradaAntiga=Number(locAtual?.caucEntrada||0);
-  const eraParcelado=['parcelado','bloco','mensal'].includes(locAtual?.caucModo);
-  if(locAtual&&eraParcelado&&parcelado&&caucEntrada!==entradaAntiga){
-    updates.caucPago=Math.min(caucValTotal,Math.max(0,Number(locAtual.caucPago||0)-entradaAntiga+caucEntrada));
+  // Caução paga registrada no contrato. Se a forma de pagamento mudou, recalcula pelos
+  // fatos (integral = total; dispensada = 0; parcelada = entrada + o que já entrou nos
+  // pagamentos). Ex.: contrato criado como "integral" e corrigido para entrada de 350
+  // registrava os 1.400 como pagos.
+  const caucMudou=!locAtual||locAtual.caucModo!==caucModo||Number(locAtual.cauc||0)!==caucValTotal
+    ||Number(locAtual.caucEntrada||0)!==caucEntrada;
+  const caucEsperado=_caucPagoEsperado({...locAtual,...updates,id});
+  const caucAtual=Number(locAtual?.caucPago||0);
+  if(Math.abs(caucEsperado-caucAtual)>0.009){
+    if(caucMudou){
+      updates.caucPago=caucEsperado;
+    } else if(confirm(`O contrato registra ${R(caucAtual)} de caução paga, mas pela forma combinada e pelos pagamentos o valor é ${R(caucEsperado)}.\n\nCorrigir para ${R(caucEsperado)}?`)){
+      updates.caucPago=caucEsperado;
+    }
   }
 
   toast('Salvando…');
   const r = await Repo.contratos.atualizar(id, updates);
   if(r.error){ toast('Erro ao salvar: '+r.mensagem,'er'); return; }
   DB.locs=DB.locs.map(l=>l.id===id?{...l,...updates}:l);
-  markDirty('loc','dash','rel');
+  const rc=await _recalcularCaucaoPendentes(DB.locs.find(l=>l.id===id));
+  if(rc.erro) toast('Contrato salvo, mas houve erro ao ajustar a caução das parcelas: '+rc.erro,'er');
+  markDirty('loc','dash','rel','pag');
   fecharModal('ml');
   // Restaurar modal para criação
   const mt=document.querySelector('#ml .mt');if(mt) mt.textContent='Nova Locação';
@@ -11267,6 +11332,8 @@ async function salvarEditLoc(id){
   const qtdParc=DB.pags.filter(p=>p.locId===id&&!p.caucAvulso&&!p.manual&&!p.cancelado).length;
   if(locAtual&&locAtual.inicio!==inicio&&qtdParc>0){
     toast(`Contrato atualizado. Atenção: as ${qtdParc} parcela(s) já geradas mantêm as datas antigas — confira em Recebimentos.`,'info');
+  } else if(rc.alteradas){
+    toast(`Contrato atualizado. Caução ajustada em ${rc.alteradas} parcela(s) em aberto ✓`);
   } else {
     toast('Contrato atualizado! ✓');
   }
